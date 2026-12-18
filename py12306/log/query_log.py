@@ -102,7 +102,7 @@ class QueryLog(BaseLog):
             self.add_log('坐席：{}'.format('，'.join(job.allow_seats)))
             self.add_log('乘车人：{}'.format('，'.join(job.members)))
             if job.except_train_numbers:
-                train_number_message = '排除 ' + '，'.join(job.allow_train_numbers)
+                train_number_message = '排除 ' + '，'.join(job.except_train_numbers)
             else:
                 train_number_message = '，'.join(job.allow_train_numbers if job.allow_train_numbers else ['不筛选'])
             self.add_log('筛选车次：{}'.format(train_number_message))
@@ -188,12 +188,13 @@ class QueryLog(BaseLog):
         return self
 
     def refresh_data(self):
-        if Config.is_cluster_enabled():
-            self.data = {**self.data, **self.refresh_data_of_cluster()}
-        else:
-            self.data['query_count'] += 1
-            self.data['last_time'] = str(datetime.datetime.now())
-            self.save_data()
+        with self._lock:
+            if Config.is_cluster_enabled():
+                self.data = {**self.data, **self.refresh_data_of_cluster()}
+            else:
+                self.data['query_count'] += 1
+                self.data['last_time'] = str(datetime.datetime.now())
+                self.save_data()
 
     def save_data(self):
         with open(self.data_path, 'w') as file:

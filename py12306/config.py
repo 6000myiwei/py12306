@@ -29,9 +29,17 @@ class Config:
     OUT_PUT_LOG_TO_FILE_ENABLED = 0
     OUT_PUT_LOG_TO_FILE_PATH = 'runtime/12306.log'
 
-    SEAT_TYPES = {'特等座': 25, '商务座': 32, '一等座': 31, '二等座': 30, '软卧': 23, '硬卧': 28, '硬座': 29, '无座': 26, }
+    SEAT_TYPES = {
+        '高级软卧': 21, '软卧': 23, '一等卧': 23, '软座': 24, '特等座': 25,
+        '无座': 26, '硬卧': 28, '二等卧': 28, '硬座': 29, '二等座': 30,
+        '一等座': 31, '商务座': 32, '动卧': 33,
+    }
 
-    ORDER_SEAT_TYPES = {'特等座': 'P', '商务座': 9, '一等座': 'M', '二等座': 'O', '软卧': 4, '硬卧': 3, '硬座': 1, '无座': 1}
+    ORDER_SEAT_TYPES = {
+        '特等座': 'P', '商务座': 9, '优选一等座': 'D', '一等座': 'M', '二等座': 'O',
+        '高级软卧': 6, '软卧': 4, '一等卧': 'I', '动卧': 'F', '硬卧': 3,
+        '二等卧': 'J', '软座': 2, '硬座': 1, '无座': 1,
+    }
 
     PROJECT_DIR = path.dirname(path.dirname(path.abspath(__file__))) + '/'
 
@@ -103,6 +111,12 @@ class Config:
     # Default time out
     TIME_OUT_OF_REQUEST = 5
 
+    # 是否检查 12306 常规维护时段（周二 23:30 - 周三 05:00）
+    CHECK_12306_OPEN_TIME = 1
+
+    # 下单失败后的车次+席别短期冷却时长（秒），防止死磕假余票
+    ORDER_COOLDOWN_SECONDS = 30
+
     envs = []
     retry_time = 5
     last_modify_time = 0
@@ -118,10 +132,11 @@ class Config:
 
     def __init__(self):
         self.init_envs()
-        self.last_modify_time = get_file_modify_time(self.CONFIG_FILE)
+        if path.exists(self.CONFIG_FILE):
+            self.last_modify_time = get_file_modify_time(self.CONFIG_FILE)
         if Config().is_slave():
             self.refresh_configs(True)
-        else:
+        elif path.exists(self.CONFIG_FILE):
             create_thread_and_run(self, 'watch_file_change', False)
 
     @classmethod

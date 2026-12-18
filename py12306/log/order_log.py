@@ -11,20 +11,20 @@ class OrderLog(BaseLog):
 
     MESSAGE_REQUEST_INIT_DC_PAGE_FAIL = '请求初始化订单页面失败'
 
-    MESSAGE_SUBMIT_ORDER_REQUEST_FAIL = '提交订单失败，错误原因 {} \n'
-    MESSAGE_SUBMIT_ORDER_REQUEST_SUCCESS = '提交订单成功'
-    MESSAGE_CHECK_ORDER_INFO_FAIL = '检查订单失败，错误原因 {} \n'
-    MESSAGE_CHECK_ORDER_INFO_SUCCESS = '检查订单成功'
+    MESSAGE_SUBMIT_ORDER_REQUEST_FAIL = '[1/5] 预下单失败，错误原因 {} \n'
+    MESSAGE_SUBMIT_ORDER_REQUEST_SUCCESS = '[1/5] 预下单(submitOrderRequest)成功，正在初始化订单页...'
+    MESSAGE_CHECK_ORDER_INFO_FAIL = '[2/5] 检查订单失败，错误原因 {} \n'
+    MESSAGE_CHECK_ORDER_INFO_SUCCESS = '[2/5] 检查订单(checkOrderInfo)成功'
 
-    MESSAGE_GET_QUEUE_INFO_SUCCESS = '获取排队信息成功，目前排队人数 {}, 余票还剩余 {} 张'
-    MESSAGE_GET_QUEUE_INFO_NO_SEAT = '接口返回实际为无票，跳过本次排队'
-    MESSAGE_GET_QUEUE_COUNT_SUCCESS = '排队成功，你当前排在第 {} 位, 余票还剩余 {} 张'
-    MESSAGE_GET_QUEUE_LESS_TICKET = '排队失败，目前排队人数已经超过余票张数'
-    MESSAGE_GET_QUEUE_COUNT_FAIL = '排队失败，错误原因 {}'
+    MESSAGE_GET_QUEUE_INFO_SUCCESS = '[3/5] 获取排队信息成功，目前排队人数 {}, 余票还剩余 {} 张'
+    MESSAGE_GET_QUEUE_INFO_NO_SEAT = '[3/5] 接口返回实际为无票，跳过本次排队'
+    MESSAGE_GET_QUEUE_COUNT_SUCCESS = '[3/5] 排队成功，你当前排在第 {} 位, 余票还剩余 {} 张'
+    MESSAGE_GET_QUEUE_LESS_TICKET = '[3/5] 排队失败，目前排队人数已经超过余票张数'
+    MESSAGE_GET_QUEUE_COUNT_FAIL = '[3/5] 排队失败，错误原因 {}'
 
-    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_SUCCESS = '# 提交订单成功！#'
-    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_ERROR = '出票失败，错误原因 {}'
-    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_FAIL = '提交订单失败，错误原因 {}'
+    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_SUCCESS = '[4/5] 已进入出票队列(confirmSingleForQueue)，正在等待出票结果...'
+    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_ERROR = '[4/5] 出票失败，错误原因 {}'
+    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_FAIL = '[4/5] 提交出票队列失败，错误原因 {}'
 
     MESSAGE_QUERY_ORDER_WAIT_TIME_WAITING = '排队等待中，排队人数 {}，预计还需要 {} 秒'
     MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL = '排队失败，错误原因 {}'

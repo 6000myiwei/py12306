@@ -4,8 +4,12 @@ import pickle
 import sys
 import time
 
-import redis
-from redis.client import PubSub
+try:
+    import redis
+    from redis.client import PubSub
+except ImportError:
+    redis = None
+    PubSub = None
 
 from py12306.cluster.redis import Redis
 from py12306.config import Config
@@ -56,7 +60,6 @@ class Cluster():
     def __init__(self, *args):
         if Config.is_cluster_enabled():
             self.session = Redis()
-        return self
 
     @classmethod
     def run(cls):

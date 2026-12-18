@@ -12,6 +12,7 @@ API_BASE_LOGIN = {
 }
 
 API_USER_LOGIN_CHECK = BASE_URL_OF_12306 + '/otn/login/conf'
+API_CHECK_USER = BASE_URL_OF_12306 + '/otn/login/checkUser'
 
 API_AUTH_QRCODE_BASE64_DOWNLOAD = {
     'url': BASE_URL_OF_12306 + '/passport/web/create-qr64'
@@ -49,9 +50,11 @@ API_INITDC_URL = BASE_URL_OF_12306 + '/otn/confirmPassenger/initDc'  # 生成订
 API_GET_QUEUE_COUNT = BASE_URL_OF_12306 + '/otn/confirmPassenger/getQueueCount'
 API_CONFIRM_SINGLE_FOR_QUEUE = BASE_URL_OF_12306 + '/otn/confirmPassenger/confirmSingleForQueue'
 API_QUERY_ORDER_WAIT_TIME = BASE_URL_OF_12306 + '/otn/confirmPassenger/queryOrderWaitTime?{}'  # 排队查询
+API_RESULT_ORDER_FOR_DC_QUEUE = BASE_URL_OF_12306 + '/otn/confirmPassenger/resultOrderForDcQueue'
 API_QUERY_INIT_PAGE = BASE_URL_OF_12306 + '/otn/leftTicket/init'
-# API_GET_BROWSER_DEVICE_ID = BASE_URL_OF_12306 + '/otn/HttpZF/logdevice'
-API_GET_BROWSER_DEVICE_ID = 'https://12306-rail-id-v2.pjialin.com/'
+# 原第三方设备指纹服务 (12306-rail-id-v2.pjialin.com) 已失效，置空避免超时阻塞
+# 如需携带 RAIL_DEVICEID / RAIL_EXPIRATION，请在 env.py 中启用 CACHE_RAIL_ID_ENABLED 手动配置
+API_GET_BROWSER_DEVICE_ID = ''
 API_FREE_CODE_QCR_API = 'https://12306-ocr.pjialin.com/check/'
 
 API_NOTIFICATION_BY_VOICE_CODE = 'http://ali-voice.showapi.com/sendVoice?'

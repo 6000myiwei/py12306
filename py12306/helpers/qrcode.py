@@ -24,38 +24,45 @@ def print_qrcode(path):
     x_white = -1  # 定位图案白块 x 坐标
     y_white = -1  # 定位图案白块 y 坐标
 
-    i = y_flag
-    while i < height:
-        if y_white > 0 and x_white > 0:
-            break
-        j = x_flag
-        while j < width:
-            total = 0
-            for k in range(planes):
-                px = lines[i][j * planes + k]
-                total += px
-            avg = total / planes
-            black = avg < threshold
+    try:
+        i = 0
+        while i < height:
             if y_white > 0 and x_white > 0:
                 break
-            if x_flag > 0 > x_white and not black:
-                x_white = j
-            if x_flag == -1 and black:
-                x_flag = j
-            if y_flag > 0 > y_white and not black:
-                y_white = i
-            if y_flag == -1 and black:
-                y_flag = i
-            if x_flag > 0 and y_flag > 0:
-                i += 1
-            j += 1
-        i += 1
+            j = 0
+            while j < width:
+                total = 0
+                for k in range(planes):
+                    px = lines[i][j * planes + k]
+                    total += px
+                avg = total / planes
+                black = avg < threshold
+                if y_white > 0 and x_white > 0:
+                    break
+                if x_flag > 0 > x_white and not black:
+                    x_white = j
+                if x_flag == -1 and black:
+                    x_flag = j
+                if y_flag > 0 > y_white and not black:
+                    y_white = i
+                if y_flag == -1 and black:
+                    y_flag = i
+                if x_flag > 0 and y_flag > 0:
+                    i += 1
+                    if i >= height:
+                        break
+                j += 1
+            i += 1
 
-    assert y_white - y_flag == x_white - x_flag
-    scale = y_white - y_flag
-
-    assert width - x_flag == height - y_flag
-    module_count = int((width - x_flag * 2) / scale)
+        if y_white <= y_flag or x_white <= x_flag:
+            raise ValueError('无法识别二维码定位点')
+        scale = y_white - y_flag
+        if scale <= 0 or (width - x_flag * 2) <= 0:
+            raise ValueError('二维码尺寸异常')
+        module_count = int((width - x_flag * 2) / scale)
+    except Exception as e:
+        print(f'\n[提示] 终端渲染二维码失败({e})，请直接打开图片扫码: {path}\n', flush=True)
+        return
 
     whole_white = '█'
     whole_black = ' '

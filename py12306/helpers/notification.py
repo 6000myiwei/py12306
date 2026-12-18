@@ -163,7 +163,8 @@ class Notification():
         """
         htmlApart = MIMEText(htmlFile, 'html')
         imageFile = qrcode_path
-        imageApart = MIMEImage(open(imageFile, 'rb').read(), imageFile.split('.')[-1])
+        with open(imageFile, 'rb') as fp:
+            imageApart = MIMEImage(fp.read(), imageFile.split('.')[-1])
         imageApart.add_header('Content-ID', '<0>')
         message.attach(imageApart)
         message.attach(htmlApart)
@@ -175,7 +176,8 @@ class Notification():
             server.send_message(message)
             server.quit()
             CommonLog.add_quick_log(CommonLog.MESSAGE_SEND_EMAIL_WITH_QRCODE_SUCCESS).flush()
-            self.push_bark(CommonLog.MESSAGE_SEND_EMAIL_WITH_QRCODE_SUCCESS)
+            if Config().BARK_ENABLED:
+                self.push_bark(CommonLog.MESSAGE_SEND_EMAIL_WITH_QRCODE_SUCCESS)
         except Exception as e:
             CommonLog.add_quick_log(CommonLog.MESSAGE_SEND_EMAIL_FAIL.format(e)).flush()
 
@@ -202,12 +204,37 @@ class Notification():
             response_error_message = result.get('description')
             CommonLog.add_quick_log(CommonLog.MESSAGE_SEND_TELEGRAM_FAIL.format(response_error_message)).flush()
 
+    @classmethod
+    def send_text_alert(cls, title, content):
+        """向所有已启用的文本通知渠道异步/安全推送告警（如登录过期需重新扫码）"""
+        if Config().DINGTALK_ENABLED:
+            try:
+                cls.dingtalk_webhook(f'{title}\n{content}')
+            except Exception:
+                pass
+        if Config().TELEGRAM_ENABLED:
+            try:
+                cls.send_to_telegram(f'{title}\n{content}')
+            except Exception:
+                pass
+        if Config().BARK_ENABLED:
+            try:
+                cls.push_bark(f'{title}：{content}')
+            except Exception:
+                pass
+        if Config().SERVERCHAN_ENABLED:
+            try:
+                cls.server_chan(Config().SERVERCHAN_KEY, title, content)
+            except Exception:
+                pass
+
     def push_to_bark(self, content):
         bark_url = Config().BARK_PUSH_URL
         if not bark_url:
             return False
 
-        response = self.session.request(url=bark_url + '/' + content, method='get')
+        encoded_content = urllib.parse.quote(str(content), safe='')
+        response = self.session.request(url=bark_url.rstrip('/') + '/' + encoded_content, method='get')
         result = response.json()
         response_status = result.get('code')
         if response_status == 200:
