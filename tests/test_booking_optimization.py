@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 from py12306.app import Dict
 from py12306.config import Config
 from py12306.helpers.api import (
+    API_AUTH_UAMAUTHCLIENT,
+    API_AUTH_UAMTK,
     API_CHECK_ORDER_INFO,
     API_CHECK_USER,
     API_CONFIRM_SINGLE_FOR_QUEUE,
@@ -506,14 +508,14 @@ class TestUserHeartbeatAndLogIO(unittest.TestCase):
         Config().USER_HEARTBEAT_INTERVAL = self._orig_hb
         Config().QUERY_STATUS_SAVE_INTERVAL = self._orig_save
 
-    def test_quiet_window_blocks_heartbeat_and_standby_uses_lightweight_check(self):
+    def test_quiet_window_blocks_heartbeat_and_standby_uses_check_user(self):
         posted = []
 
         class FakeUserSess:
             def post(self, url, data=None, headers=None, **kwargs):
                 posted.append(url)
-                if url == API_USER_LOGIN_CHECK:
-                    return FakeResponse(json_data={'data': {'is_login': 'Y', 'now': int(time.time() * 1000)}})
+                if url == API_CHECK_USER:
+                    return FakeResponse(json_data={'status': True, 'data': {'flag': True}})
                 if url == API_USER_INFO['url']:
                     return FakeResponse(json_data={'data': {'userDTO': {'loginUserDTO': {'name': 'tester'}}}})
                 return FakeResponse(json_data={})
@@ -527,15 +529,96 @@ class TestUserHeartbeatAndLogIO(unittest.TestCase):
             self.assertTrue(user.check_heartbeat())
         self.assertEqual(posted, [])
 
-        # 2) 退出静音窗口 + 远期挂机状态：仅发轻量 /otn/login/conf，不发 initQueryUserInfoApi
+        # 2) 退出静音窗口 + 远期挂机状态：发 /otn/login/checkUser 真保活，不发 initQueryUserInfoApi
         user._quiet_until_monotonic = 0.0
         with patch.object(user, 'is_first_time', return_value=False), \
              patch.object(Query, 'is_account_in_standby', return_value=True), \
              patch.object(user, 'user_did_load'):
             self.assertTrue(user.check_heartbeat())
 
-        self.assertEqual(posted, [API_USER_LOGIN_CHECK])
+        self.assertEqual(posted, [API_CHECK_USER])
         self.assertNotIn(API_USER_INFO['url'], posted)
+
+    def test_heartbeat_network_error_does_not_force_relogin(self):
+        class FlakySess:
+            def post(self, url, data=None, headers=None, **kwargs):
+                return FakeResponse(text='Bad Gateway', status_code=502)
+
+        user = make_test_user(session=FlakySess())
+        user.last_heartbeat = 0
+        with patch.object(user, 'is_first_time', return_value=False), \
+             patch.object(user, 'handle_login') as mock_login, \
+             patch.object(user, 'silent_reauth') as mock_reauth:
+            self.assertTrue(user.check_heartbeat())
+        mock_login.assert_not_called()
+        mock_reauth.assert_not_called()
+        self.assertGreater(user._next_heartbeat_retry_monotonic, time.monotonic())
+
+    def test_heartbeat_expired_recovers_silently_via_uamtk_without_qr(self):
+        called = []
+
+        class ReauthSess:
+            def post(self, url, data=None, headers=None, **kwargs):
+                called.append(url)
+                if url == API_CHECK_USER:
+                    return FakeResponse(json_data={'status': True, 'data': {'flag': False}})
+                if url == API_AUTH_UAMTK['url']:
+                    return FakeResponse(json_data={'result_code': 0, 'newapptk': 'NEW_TK_999'})
+                if url == API_AUTH_UAMAUTHCLIENT['url']:
+                    return FakeResponse(json_data={'result_code': 0, 'username': 'tester'})
+                return FakeResponse(json_data={})
+
+        user = make_test_user(session=ReauthSess())
+        user.last_heartbeat = 0
+        with patch.object(user, 'is_first_time', return_value=False), \
+             patch.object(user, 'save_user') as mock_save, \
+             patch.object(user, 'user_did_load'), \
+             patch.object(user, 'handle_login') as mock_login:
+            self.assertTrue(user.check_heartbeat())
+
+        self.assertEqual(called, [API_CHECK_USER, API_AUTH_UAMTK['url'], API_AUTH_UAMAUTHCLIENT['url']])
+        mock_save.assert_called_once()
+        mock_login.assert_not_called()
+        self.assertTrue(user.is_session_recently_verified(max_age=5.0))
+
+    def test_heartbeat_falls_back_to_qr_only_when_uamtk_also_expired(self):
+        class FullyExpiredSess:
+            def post(self, url, data=None, headers=None, **kwargs):
+                if url == API_CHECK_USER:
+                    return FakeResponse(json_data={'status': True, 'data': {'flag': False}})
+                if url == API_AUTH_UAMTK['url']:
+                    return FakeResponse(json_data={'result_code': 1, 'result_message': '用户未登录'})
+                return FakeResponse(json_data={})
+
+        user = make_test_user(session=FullyExpiredSess())
+        user.last_heartbeat = 0
+        with patch.object(user, 'is_first_time', return_value=False), \
+             patch.object(user, 'user_did_load'), \
+             patch.object(user, 'handle_login', return_value=True) as mock_login:
+            self.assertTrue(user.check_heartbeat())
+        mock_login.assert_called_once_with(expire=True)
+
+    def test_warm_for_order_and_response_hook_try_silent_reauth_first(self):
+        class ReauthOnlySess:
+            def post(self, url, data=None, headers=None, **kwargs):
+                if url == API_CHECK_USER:
+                    return FakeResponse(json_data={'status': True, 'data': {'flag': False}})
+                if url == API_AUTH_UAMTK['url']:
+                    return FakeResponse(json_data={'result_code': 0, 'newapptk': 'FRESH_TK'})
+                if url == API_AUTH_UAMAUTHCLIENT['url']:
+                    return FakeResponse(json_data={'result_code': 0, 'username': 'tester'})
+                return FakeResponse(json_data={})
+
+        user = make_test_user(session=ReauthOnlySess())
+        with patch.object(user, 'save_user'):
+            self.assertTrue(user.warm_for_order())
+
+        # response_login_check 收到 noLogin 时优先静默续签，成功则不弹窗重扫
+        nologin_resp = FakeResponse(json_data={'data': {'noLogin': 'true'}})
+        with patch.object(user, 'save_user'), \
+             patch.object(user, 'handle_login') as mock_login:
+            user.response_login_check(nologin_resp)
+        mock_login.assert_not_called()
 
     def test_response_login_check_skips_html_json_parsing(self):
         user = make_test_user()
@@ -679,9 +762,13 @@ class TestEndToEndReleaseSimulation(unittest.TestCase):
         with patch.object(User, 'is_empty', return_value=False), \
              patch.object(job, 'get_user', return_value=user), \
              patch.object(Order, 'order_did_success', fake_order_success), \
+             patch('py12306.query.job.FastEndpointSelector.select_fastest', return_value='124.225.115.67') as mock_fast_ip, \
              patch('py12306.query.job.Event') as mock_event:
             mock_event.return_value.job_destroy.side_effect = lambda d: job.destroy()
             job.start()
+
+        # 0) 战前预热自动触发了实时官方边缘节点优选
+        mock_fast_ip.assert_called_once_with(force=True)
 
         # 1) 所有查票请求均不得在开售预热/挂机阶段提前发出（均应在 T - 0.1s 之后）
         query_times = [dt for kind, dt in timeline if kind == 'query']

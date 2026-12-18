@@ -11,6 +11,7 @@ from py12306.config import Config
 from py12306.helpers.api import API_QUERY_INIT_PAGE, LEFT_TICKETS
 from py12306.helpers.clock import ServerClock
 from py12306.helpers.event import Event
+from py12306.helpers.fast_endpoint import FastEndpointSelector
 from py12306.helpers.func import *
 from py12306.helpers.station import Station
 from py12306.helpers.type import OrderSeatType, SeatType
@@ -255,15 +256,23 @@ class Job:
         self._probe_sessions = []
 
     def _do_preflight_warmup(self):
-        """阶段二（T-180s）：刷新最新查票接口/Cookie、检查账号乘客、清空退避与冷却"""
+        """阶段二（T-180s）：优选最低延迟官方边缘节点、刷新最新查票接口/Cookie、检查账号乘客、清空退避与冷却"""
         self._warmup_done = True
         self.error_streak = 0
         self.interval_additional = 0.0
         self.cooldown_map.clear()
 
         QueryLog.add_quick_log(
-            f'[战前预热] 任务 [{self.job_name}] 进入开售预热阶段，正在刷新查票接口、Cookie 与账号状态...'
+            f'[战前预热] 任务 [{self.job_name}] 进入开售预热阶段，正在优选低延迟节点并刷新接口/Cookie/账号状态...'
         ).flush()
+        if Config().FAST_IP_OPTIMIZE_ENABLED and not Config().is_cdn_enabled() and not Const.IS_TEST:
+            best_ip = FastEndpointSelector.select_fastest(force=True)
+            if best_ip:
+                st = FastEndpointSelector.get_status()
+                rtt_ms = (st.get('pinned_rtt') or 0) * 1000
+                QueryLog.add_quick_log(
+                    f'[节点优选] 任务 [{self.job_name}] 已锁定最低延迟官方 IP: {best_ip} (温连接 RTT {rtt_ms:.1f}ms)'
+                ).flush()
         self.query.refresh_query_api_type(self.session)
         user = self.get_user()
         if user:

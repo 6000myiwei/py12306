@@ -8,6 +8,7 @@ from py12306.cluster.cluster import Cluster
 from py12306.config import Config
 from py12306.helpers.api import API_GET_BROWSER_DEVICE_ID, API_QUERY_INIT_PAGE, API_USER_LOGIN_CHECK
 from py12306.helpers.clock import ServerClock
+from py12306.helpers.fast_endpoint import FastEndpointSelector
 from py12306.helpers.func import *
 from py12306.helpers.request import Request
 from py12306.log.query_log import QueryLog
@@ -48,16 +49,30 @@ class Query:
         return session
 
     def apply_device_id(self, session):
-        """配置设备指纹 Cookie（优先本地配置，不阻塞在已失效的第三方服务）"""
+        """配置浏览器环境 Cookie 与设备指纹（支持现版 uKey 及旧版 RAIL_DEVICEID）"""
+        applied = False
+        browser_cookies = getattr(Config(), 'BROWSER_COOKIES', None)
+        if isinstance(browser_cookies, dict) and browser_cookies:
+            session.cookies.update({str(k): str(v) for k, v in browser_cookies.items() if v})
+            applied = True
+
         if Config().is_cache_rail_id_enabled() and Config().RAIL_DEVICEID:
+            exp_raw = str(Config().RAIL_EXPIRATION or '').strip()
+            if exp_raw.isdigit():
+                exp_ts = int(exp_raw) / 1000.0
+                if exp_ts < time.time():
+                    QueryLog.add_quick_log(
+                        '[提示] 当前配置的 RAIL_EXPIRATION 已过期，建议运行 '
+                        'scripts/sync_browser_fingerprint.py 重新同步浏览器指纹'
+                    ).flush()
             session.cookies.update({
-                'RAIL_EXPIRATION': Config().RAIL_EXPIRATION,
+                'RAIL_EXPIRATION': exp_raw,
                 'RAIL_DEVICEID': Config().RAIL_DEVICEID,
             })
             return True
 
-        if not API_GET_BROWSER_DEVICE_ID:
-            return False
+        if applied or not API_GET_BROWSER_DEVICE_ID:
+            return applied
 
         response = session.get(API_GET_BROWSER_DEVICE_ID)
         if response.status_code == 200:
@@ -97,6 +112,19 @@ class Query:
     def run(cls):
         self = cls()
         app_available_check()
+        # 若开启实时官方边缘节点优选且非测试模式、且不是全员远期挂机，先做一次快速优选
+        if (
+            Config().FAST_IP_OPTIMIZE_ENABLED
+            and not Config().is_cdn_enabled()
+            and not Const.IS_TEST
+            and self.jobs
+            and not all(j.seconds_until_start() is not None and j.seconds_until_start() > Config().PRE_START_WARMUP_SECONDS for j in self.jobs)
+        ):
+            best_ip = FastEndpointSelector.select_fastest()
+            if best_ip:
+                st = FastEndpointSelector.get_status()
+                rtt_ms = (st.get('pinned_rtt') or 0) * 1000
+                QueryLog.add_quick_log(f'[节点优选] 已锁定最低延迟官方边缘 IP: {best_ip} (温连接 RTT {rtt_ms:.1f}ms)').flush()
         self.start()
 
     @classmethod

@@ -107,6 +107,13 @@ class Config:
     CACHE_RAIL_ID_ENABLED = 0
     RAIL_EXPIRATION = ''
     RAIL_DEVICEID = ''
+    # 可选：与浏览器指纹一致的 User-Agent 与长效环境 Cookie（如 uKey，可用 scripts/sync_browser_fingerprint.py 一键同步）
+    USER_AGENT = ''
+    BROWSER_COOKIES = {}
+
+    # 实时 DNS/DoH 优选最低延迟官方边缘 IP（自动关闭旧式随机 CDN 时生效，保持 SNI 与 Keep-Alive）
+    FAST_IP_OPTIMIZE_ENABLED = 1
+    FAST_IP_TTL_SECONDS = 600
 
     # Default time out
     TIME_OUT_OF_REQUEST = 5
@@ -132,7 +139,7 @@ class Config:
     ORDER_SKIP_QUEUE_COUNT = 1            # 跳过非必须的 getQueueCount RTT 直接进入排队
 
     # 心跳保活与静音窗口
-    USER_HEARTBEAT_IDLE_INTERVAL = 300    # 远期静默挂机时的轻量保活间隔（秒）
+    USER_HEARTBEAT_IDLE_INTERVAL = 240    # 远期静默挂机时的轻量保活间隔（秒，约 4 分钟一次防 /otn 超时）
     USER_HEARTBEAT_QUIET_AFTER_SECONDS = 60  # 开售后暂停后台心跳的静音时长（秒）
 
     # 查询状态文件落盘节流（每 N 次查询写一次 status.json）
@@ -237,6 +244,19 @@ class Config:
                         Query().update_query_interval(auto=True)
                     elif key == 'CDN_ENABLED':
                         Cdn().update_cdn_status(auto=True)
+                    elif key in ('RAIL_DEVICEID', 'RAIL_EXPIRATION', 'CACHE_RAIL_ID_ENABLED', 'BROWSER_COOKIES'):
+                        extra_cookies = dict(self.BROWSER_COOKIES or {}) if isinstance(self.BROWSER_COOKIES, dict) else {}
+                        if self.is_cache_rail_id_enabled() and self.RAIL_DEVICEID:
+                            extra_cookies['RAIL_EXPIRATION'] = self.RAIL_EXPIRATION
+                            extra_cookies['RAIL_DEVICEID'] = self.RAIL_DEVICEID
+                        if extra_cookies:
+                            Query().session.cookies.update(extra_cookies)
+                            for job in Query().jobs:
+                                if getattr(job, 'session', None):
+                                    job.session.cookies.update(extra_cookies)
+                            for user in User().users:
+                                if getattr(user, 'session', None):
+                                    user.session.cookies.update(extra_cookies)
 
     @staticmethod
     def is_master():  # 是不是 主

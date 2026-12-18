@@ -55,6 +55,7 @@ class UserJob:
         self._is_logging_in = False
         self.last_session_verified_monotonic = 0.0
         self._quiet_until_monotonic = 0.0
+        self._next_heartbeat_retry_monotonic = 0.0
         self.last_init_dc_transient_error = False
         self.init_data(info)
 
@@ -110,11 +111,42 @@ class UserJob:
         ) <= max_age
 
     def warm_for_order(self):
-        """开售前预热下单 Session 的 TCP/TLS 连接并完成最终登录态校验"""
+        """开售前预热下单 Session 的 TCP/TLS 连接并完成最终登录态校验；若短会话过期则自动静默续签"""
         ok = self.check_user_session()
+        if not ok:
+            ok = self.silent_reauth()
         if ok:
             self.set_last_heartbeat()
         return ok
+
+    def silent_reauth(self):
+        """
+        尝试利用 passport 长效 uamtk Cookie 静默续签 /otn 业务会话（无需重新扫码）。
+        成功返回 True，失败返回 False。
+        """
+        if not self._login_lock.acquire(blocking=False):
+            return False
+        prev_flag = self._is_logging_in
+        self._is_logging_in = True
+        try:
+            new_tk = self.auth_uamtk()
+            if not new_tk:
+                return False
+            user_name = self.auth_uamauthclient(new_tk)
+            if not user_name:
+                return False
+            self.update_user_info({'user_name': user_name})
+            self.save_user()
+            self.last_session_verified_monotonic = time.monotonic()
+            self.set_last_heartbeat()
+            self.is_ready = True
+            UserLog.add_quick_log(f'账号 [{self.get_name()}] 已通过 uamtk 静默续签成功，无需重新扫码').flush()
+            return True
+        except Exception:
+            return False
+        finally:
+            self._is_logging_in = prev_flag
+            self._login_lock.release()
 
     def _effective_heartbeat_interval(self):
         base = Config().USER_HEARTBEAT_INTERVAL
@@ -131,15 +163,34 @@ class UserJob:
         if self.is_in_quiet_window():
             return True
 
+        # 网络异常后的短退避，防止断网期间每 5s 狂刷
+        if time.monotonic() < self._next_heartbeat_retry_monotonic:
+            return True
+
         effective_interval = self._effective_heartbeat_interval()
         # 心跳检测
         if self.get_last_heartbeat() and (time_int() - self.get_last_heartbeat()) < effective_interval:
             return True
+
         # 只有单机或主节点才能走到这
-        is_standby = effective_interval > Config().USER_HEARTBEAT_INTERVAL
-        if self.is_first_time() or not self.check_user_is_login(lightweight=is_standby):
+        if self.is_first_time():
             if not self.handle_login():
                 return False
+        else:
+            is_standby = effective_interval > Config().USER_HEARTBEAT_INTERVAL
+            status = self.check_user_is_login_status(lightweight=is_standby)
+            if status == 'network_error':
+                # 偶发网络抖动或 5xx 绝不踢出重登，15 秒后再试
+                self._next_heartbeat_retry_monotonic = time.monotonic() + 15.0
+                UserLog.add_quick_log(
+                    f'账号 [{self.get_name() or self.user_name}] 心跳检测遇到网络异常，保留当前会话，15 秒后重试'
+                ).flush()
+                return True
+            if status == 'expired':
+                # 优先尝试 uamtk 静默续签，仅当 passport 会话也失效时才触发重新扫码
+                if not self.silent_reauth():
+                    if not self.handle_login(expire=True):
+                        return False
 
         self.user_did_load()
         message = UserLog.MESSAGE_USER_HEARTBEAT_NORMAL.format(self.get_name(), effective_interval)
@@ -337,26 +388,38 @@ class UserJob:
                 time.sleep(self.retry_time)
         return None, None
 
-    def check_user_is_login(self, lightweight=False):
-        t0 = time.monotonic()
-        response = self.session.post(API_USER_LOGIN_CHECK, data={})
-        rtt = time.monotonic() - t0
+    def check_user_is_login_status(self, lightweight=False):
+        """
+        使用 /otn/login/checkUser 有效保活并区分三态结果：
+        - 'ok'            : 登录态有效（同时刷新 /otn 会话活跃期）
+        - 'expired'       : 12306 明确返回未登录（应先尝试 silent_reauth）
+        - 'network_error' : 网络超时/5xx/空响应（不应误判掉线）
+        """
+        response = self.session.post(
+            API_CHECK_USER,
+            data={'_json_att': ''},
+            headers={'If-Modified-Since': '0', 'Cache-Control': 'no-cache'},
+        )
+        if response.status_code != 200:
+            return 'network_error'
         result = response.json()
-        server_now = result.get('data.now')
-        if server_now:
-            ServerClock.update_from_conf(server_now, rtt_seconds=rtt)
-        is_login = result.get('data.is_login', False) == 'Y'
-        if is_login:
+        if not isinstance(result, dict) or 'data' not in result or not isinstance(result.get('data'), dict):
+            return 'network_error'
+
+        if bool(result.get('data.flag')):
             self.last_session_verified_monotonic = time.monotonic()
             self.set_last_heartbeat()
-            # 远期挂机轻量保活且已有用户信息时，跳过多余的 initQueryUserInfoApi 与重复写盘
-            if lightweight and self.info:
-                return True
-            if self.get_user_info():
-                return True
-            self.save_user()
-            return False
-        return is_login
+            # 仅在尚无用户信息且非轻量挂机时拉一次用户信息，且其偶发失败不推翻已确认的登录态
+            if not lightweight and not self.info:
+                try:
+                    self.get_user_info()
+                except Exception:
+                    pass
+            return 'ok'
+        return 'expired'
+
+    def check_user_is_login(self, lightweight=False):
+        return self.check_user_is_login_status(lightweight=lightweight) == 'ok'
 
     def check_user_session(self):
         """下单前快速校验会话是否仍有效（对应 12306 /otn/login/checkUser）"""
@@ -392,8 +455,14 @@ class UserJob:
 
     def request_device_id(self):
         """
-        加载或获取浏览器特征 ID（优先使用本地配置的 RAIL_DEVICEID，避免阻塞在失效第三方服务）
+        加载浏览器环境 Cookie 与设备特征 ID（支持现版 uKey 及旧版 RAIL_DEVICEID）
         """
+        applied = False
+        browser_cookies = getattr(Config(), 'BROWSER_COOKIES', None)
+        if isinstance(browser_cookies, dict) and browser_cookies:
+            self.session.cookies.update({str(k): str(v) for k, v in browser_cookies.items() if v})
+            applied = True
+
         if Config().is_cache_rail_id_enabled() and Config().RAIL_DEVICEID:
             self.session.cookies.update({
                 'RAIL_EXPIRATION': Config().RAIL_EXPIRATION,
@@ -401,8 +470,8 @@ class UserJob:
             })
             return True
 
-        if not API_GET_BROWSER_DEVICE_ID:
-            return False
+        if applied or not API_GET_BROWSER_DEVICE_ID:
+            return applied
 
         response = self.session.get(API_GET_BROWSER_DEVICE_ID)
         if response.status_code == 200:
@@ -465,10 +534,18 @@ class UserJob:
 
     def did_loaded_user(self):
         """
-        恢复用户成功
+        恢复用户成功（若 /otn 短会话已过期，自动尝试用持久化的 uamtk 静默续签）
         """
         UserLog.add_quick_log(UserLog.MESSAGE_LOADED_USER.format(self.user_name)).flush()
-        if self.check_user_is_login() and self.get_user_info():
+        alive = self.check_user_is_login()
+        if not alive:
+            alive = self.silent_reauth()
+        if alive:
+            if not self.info:
+                try:
+                    self.get_user_info()
+                except Exception:
+                    pass
             UserLog.add_quick_log(UserLog.MESSAGE_LOADED_USER_SUCCESS.format(self.user_name)).flush()
             UserLog.print_welcome_user(self)
             self.preload_passengers()
@@ -563,7 +640,8 @@ class UserJob:
         can_relogin = (not Config().is_cluster_enabled()) or Config().is_master()
         if can_relogin and response.json().get('data.noLogin') == 'true':
             self.last_session_verified_monotonic = 0.0
-            self.handle_login(expire=True)
+            if not self.silent_reauth():
+                self.handle_login(expire=True)
 
     def get_user_passengers(self, max_retries=None):
         if self.passengers:
