@@ -123,6 +123,9 @@ class Query:
                 jobs_do(self.jobs, 'run')
                 if Const.IS_TEST:
                     return
+                # 单线程多任务且所有任务都在远期挂机时，避免空转 CPU
+                if len(self.jobs) > 1 and all(getattr(j, 'is_in_standby', False) for j in self.jobs):
+                    stay_second(1)
 
     def refresh_jobs(self):
         """
@@ -170,6 +173,49 @@ class Query:
     def job_by_account_key(cls, account_key) -> Job:
         self = cls()
         return objects_find_object_by_key_value(self.jobs, 'account_key', account_key)
+
+    @classmethod
+    def is_account_in_standby(cls, account_key):
+        """判断指定账号下的所有活跃查询任务是否均处于远期静默挂机状态"""
+        self = cls()
+        account_key = str(account_key)
+        account_jobs = [job for job in self.jobs if job.is_alive and str(job.account_key) == account_key]
+        if not account_jobs:
+            return False
+        return all(getattr(job, 'is_in_standby', False) for job in account_jobs)
+
+    @classmethod
+    def refresh_query_api_type(cls, session=None):
+        """主动重新抓取最新的 CLeftTicketUrl（避免提前数小时挂机期间查票接口路径变化）"""
+        self = cls()
+        sess = session or self.session
+        new_api_type = None
+        try:
+            response = sess.get(API_QUERY_INIT_PAGE)
+            if response.status_code == 200:
+                res = re.search(r"var CLeftTicketUrl\s*=\s*'([^']+)';", response.text)
+                if res:
+                    new_api_type = res.group(1)
+        except Exception:
+            pass
+
+        if not new_api_type:
+            try:
+                t0 = time.monotonic()
+                conf_resp = sess.get(API_USER_LOGIN_CHECK)
+                rtt = time.monotonic() - t0
+                conf_json = conf_resp.json()
+                server_now = conf_json.get('data.now')
+                if server_now:
+                    ServerClock.update_from_conf(server_now, rtt_seconds=rtt)
+                if conf_json.get('data.queryUrl'):
+                    new_api_type = conf_json.get('data.queryUrl')
+            except Exception:
+                pass
+
+        if new_api_type:
+            self.api_type = new_api_type
+        return self.api_type
 
     @classmethod
     def get_query_api_type(cls):

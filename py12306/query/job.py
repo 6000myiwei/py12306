@@ -1,5 +1,7 @@
 import datetime
+import queue
 import random
+import threading
 import time
 from datetime import timedelta
 
@@ -20,7 +22,7 @@ from py12306.user.user import User
 
 class Job:
     """
-    查询任务
+    查询任务（支持 start_time 分阶段静默挂机 -> 战前预热 -> 动态 RTT 交错点火 -> 爆发期 -> 常规捡漏）
     """
     INDEX_TICKET_NUM = 11
     INDEX_TRAIN_NUMBER = 3
@@ -34,10 +36,13 @@ class Job:
     INDEX_ARRIVE_TIME = 9
 
     max_buy_time = 30  # 允许提前配置待起售日期（常规预售期 15 天）
+    STANDBY_LOG_INTERVAL_SECONDS = 600.0
+    LAUNCH_NOT_ON_SALE_RETRY_SLEEP = 0.03
 
     def __init__(self, info, query):
         self.id = 0
         self.is_alive = True
+        self._stop_event = threading.Event()
         self.job_name = None
         self.left_dates = []
         self.left_date = None
@@ -60,7 +65,17 @@ class Job:
         self.choose_seats = ''        # 选座，如 '1A1F'
         self.start_time = None
         self._parsed_start_time = None
-        self._pre_start_synced = False
+        self._start_timestamp = None
+
+        # 开售分阶段状态
+        self.is_in_standby = False
+        self._warmup_done = False
+        self._precise_sync_done = False
+        self._conn_warmed = False
+        self._launch_fired = False
+        self._last_standby_log_monotonic = 0.0
+        self._probe_sessions = []
+
         self.members = []
         self.member_num = 0
         self.member_num_take = 0  # 最终提交的人数
@@ -69,6 +84,7 @@ class Job:
         self.retry_time = 3
 
         self.interval = {}
+        self.burst_interval = {}
         self.interval_additional = 0.0
         self.interval_additional_max = 10.0
         self.error_streak = 0
@@ -91,9 +107,10 @@ class Job:
         self.init_data(info)
         self.update_interval()
 
-    def _warm_session_cookies(self):
+    def _warm_session_cookies(self, session=None):
+        sess = session or self.session
         try:
-            self.session.get(API_QUERY_INIT_PAGE, timeout=self.query_time_out)
+            sess.get(API_QUERY_INIT_PAGE, timeout=self.query_time_out)
         except Exception:
             pass
 
@@ -107,6 +124,17 @@ class Job:
             except ValueError:
                 continue
         raise ValueError(f'无法解析 start_time 格式: {value}，请使用 YYYY-MM-DD HH:MM:SS 或 YYYY-MM-DD-HH-MM-SS')
+
+    @staticmethod
+    def _format_duration(seconds):
+        total = max(0, int(seconds))
+        hours, rem = divmod(total, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours > 0:
+            return f'{hours}小时{minutes}分{secs}秒'
+        if minutes > 0:
+            return f'{minutes}分{secs}秒'
+        return f'{secs}秒'
 
     def init_data(self, info):
         self.id = md5(info)
@@ -125,6 +153,16 @@ class Job:
         self.choose_seats = str(info.get('choose_seats') or '').upper()
         self.start_time = info.get('start_time')
         self._parsed_start_time = self._parse_start_time(self.start_time)
+        self._start_timestamp = self._parsed_start_time.timestamp() if self._parsed_start_time else None
+        # 如果启动时开售时间已经过去超过爆发期，直接标记已过起售，按常规捡漏运行
+        if self._start_timestamp is not None:
+            elapsed = ServerClock.now_timestamp() - self._start_timestamp
+            if elapsed > float(Config().LAUNCH_RETRY_WINDOW_SECONDS):
+                self._warmup_done = True
+                self._precise_sync_done = True
+                self._conn_warmed = True
+                self._launch_fired = True
+
         self.members = list(map(str, info.get('members') or []))
         self.member_num = len(self.members)
         self.member_num_take = self.member_num
@@ -142,23 +180,301 @@ class Job:
 
     def update_interval(self):
         self.interval = self.query.interval
+        self.burst_interval = init_interval_by_number(Config().BURST_QUERY_INTERVAL)
 
     def run(self):
         self.start()
 
+    def seconds_until_start(self):
+        """距离开售时刻的剩余秒数（负数表示已开售）；未配置 start_time 返回 None"""
+        if self._start_timestamp is None:
+            return None
+        return self._start_timestamp - ServerClock.now_timestamp()
+
+    def is_in_burst_window(self):
+        """是否处于开售爆发期（T+0 ~ T+BURST_DURATION_SECONDS）"""
+        remaining = self.seconds_until_start()
+        if remaining is None:
+            return False
+        elapsed = -remaining
+        return -0.5 <= elapsed <= float(Config().BURST_DURATION_SECONDS)
+
+    def is_in_launch_retry_window(self):
+        """是否处于开售瞬间极速重试窗口（用于未起售状态零停顿重发）"""
+        remaining = self.seconds_until_start()
+        if remaining is None:
+            return False
+        elapsed = -remaining
+        return -0.5 <= elapsed <= float(Config().LAUNCH_RETRY_WINDOW_SECONDS)
+
     def check_current_time(self):
-        """判断是否进入起售窗口（基于校准后的 12306 服务器时间）"""
-        if not self._parsed_start_time:
+        """向后兼容方法：判断是否已进入或超过起售窗口"""
+        remaining = self.seconds_until_start()
+        if remaining is None:
             return True
-        now = ServerClock.now()
-        remaining = (self._parsed_start_time - now).total_seconds()
-        # 开售前 60 秒主动再校准一次服务器时间，确保毫秒级精度
-        if 20 < remaining <= 60 and not self._pre_start_synced:
-            self._pre_start_synced = True
-            ServerClock.sync(self.session, force=True)
-            now = ServerClock.now()
-            remaining = (self._parsed_start_time - now).total_seconds()
-        return remaining <= 20
+        return remaining <= float(Config().PRE_START_CONN_WARMUP_SECONDS)
+
+    def _interruptible_sleep(self, seconds):
+        if seconds <= 0:
+            return
+        self._stop_event.wait(seconds)
+
+    def _wait_until_server_ts(self, target_ts, cancel_event=None):
+        """按校准后的 ServerClock 阶梯收敛等待到目标时间戳（毫秒级精度）"""
+        while self.is_alive and not self._stop_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            diff = target_ts - ServerClock.now_timestamp()
+            if diff <= 0:
+                return True
+            if diff > 1.0:
+                self._interruptible_sleep(min(0.5, diff - 0.5))
+            elif diff > 0.1:
+                self._interruptible_sleep(diff - 0.05)
+            elif diff > 0.015:
+                time.sleep(0.005)
+            else:
+                time.sleep(0.001)
+        return False
+
+    def _prepare_launch_probe_sessions(self, count):
+        """在开售前预热并发探针的独立 Session 与 TCP/TLS 连接"""
+        self._close_probe_sessions()
+        extra = max(0, int(count) - 1)
+        for _ in range(extra):
+            sess = self.query.create_query_session()
+            self._warm_session_cookies(sess)
+            self._probe_sessions.append(sess)
+
+    def _close_probe_sessions(self):
+        for sess in self._probe_sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        self._probe_sessions = []
+
+    def _do_preflight_warmup(self):
+        """阶段二（T-180s）：刷新最新查票接口/Cookie、检查账号乘客、清空退避与冷却"""
+        self._warmup_done = True
+        self.error_streak = 0
+        self.interval_additional = 0.0
+        self.cooldown_map.clear()
+
+        QueryLog.add_quick_log(
+            f'[战前预热] 任务 [{self.job_name}] 进入开售预热阶段，正在刷新查票接口、Cookie 与账号状态...'
+        ).flush()
+        self.query.refresh_query_api_type(self.session)
+        user = self.get_user()
+        if user:
+            if not user.warm_for_order():
+                QueryLog.add_quick_log(
+                    f'[战前预热] 警告：账号 [{user.user_name}] 登录态校验未通过，正在尝试重登...'
+                ).flush()
+                user.handle_login(expire=True)
+            else:
+                self.check_passengers()
+
+    def _do_precise_clock_sync(self, remaining):
+        """阶段二末（T-25s）：多采样精准对时并开启下单账号心跳静音窗口"""
+        self._precise_sync_done = True
+        user = self.get_user()
+        if user:
+            quiet_sec = max(0.0, remaining) + float(Config().USER_HEARTBEAT_QUIET_AFTER_SECONDS)
+            user.enter_quiet_window(quiet_sec)
+        offset, best_rtt = ServerClock.sync_precise(self.session, samples=3, interval=0.12)
+        half_rtt = ServerClock.estimated_one_way_seconds()
+        QueryLog.add_quick_log(
+            f'[精准对时] 任务 [{self.job_name}] 时钟偏移 {offset:+.3f}s，最小 RTT {best_rtt * 1000:.1f}ms，'
+            f'首枪提前量 {half_rtt * 1000:.1f}ms'
+        ).flush()
+
+    def _do_connection_warmup(self):
+        """阶段三（T-3s）：预热查票与下单双连接池，并完成最终登录态确认"""
+        self._conn_warmed = True
+        self._warm_session_cookies(self.session)
+        probe_count = max(1, int(Config().LAUNCH_STAGGER_PROBES))
+        if probe_count > 1 and not Const.IS_TEST:
+            self._prepare_launch_probe_sessions(probe_count)
+        user = self.get_user()
+        if user:
+            user.enter_quiet_window(float(Config().USER_HEARTBEAT_QUIET_AFTER_SECONDS) + 10.0)
+            ok = user.warm_for_order()
+            QueryLog.add_quick_log(
+                f'[连接预热] 任务 [{self.job_name}] 查票/下单连接池预热完成，登录态={"有效" if ok else "异常"}'
+            ).flush()
+
+    def wait_for_start_window(self):
+        """
+        执行开售前的分阶段等待与预热。
+        返回:
+            'ready'    -> 可以立即发起查票/开售点火
+            'deferred' -> 单线程多任务场景下本任务仍在远期挂机，先让出控制权给其他任务
+            'stopped'  -> 任务已停止
+        """
+        if self._start_timestamp is None or self._launch_fired or Const.IS_TEST:
+            self.is_in_standby = False
+            return 'ready'
+
+        warmup_sec = float(Config().PRE_START_WARMUP_SECONDS)
+        sync_sec = float(Config().PRE_START_SYNC_SECONDS)
+        conn_sec = float(Config().PRE_START_CONN_WARMUP_SECONDS)
+        non_blocking_standby = (not Config().QUERY_JOB_THREAD_ENABLED) and len(self.query.jobs) > 1
+
+        while self.is_alive and not self._stop_event.is_set():
+            remaining = self.seconds_until_start()
+            if remaining is None:
+                self.is_in_standby = False
+                return 'ready'
+
+            # 阶段一：远期静默挂机（零查票请求）
+            if remaining > warmup_sec:
+                self.is_in_standby = True
+                now_mono = time.monotonic()
+                if (now_mono - self._last_standby_log_monotonic) >= self.STANDBY_LOG_INTERVAL_SECONDS:
+                    self._last_standby_log_monotonic = now_mono
+                    QueryLog.add_quick_log(
+                        f'[静默挂机] 任务 [{self.job_name}] 距离开售 {self.start_time} '
+                        f'还有 {self._format_duration(remaining)}，暂停查票以防风控'
+                    ).flush()
+                if non_blocking_standby:
+                    return 'deferred'
+                sleep_chunk = min(30.0, max(0.05, remaining - warmup_sec))
+                self._interruptible_sleep(sleep_chunk)
+                continue
+
+            self.is_in_standby = False
+
+            # 若用户临时启动脚本时距离开售已不足 1 秒，跳过耗时预热/多采样对时，优先保障准点点火
+            if remaining <= 1.0 and not self._conn_warmed:
+                self._warmup_done = True
+                self._precise_sync_done = True
+                self._conn_warmed = True
+                user = self.get_user()
+                if user:
+                    user.enter_quiet_window(float(Config().USER_HEARTBEAT_QUIET_AFTER_SECONDS) + 10.0)
+                return 'ready'
+
+            # 阶段二：战前预热（T-180s ~ T-25s）
+            if not self._warmup_done:
+                self._do_preflight_warmup()
+                continue
+
+            if remaining > sync_sec:
+                sleep_chunk = min(5.0, max(0.02, remaining - sync_sec))
+                self._interruptible_sleep(sleep_chunk)
+                continue
+
+            # 阶段二末：多采样精准对时 + 开启心跳静音窗口（T-25s ~ T-3s）
+            if not self._precise_sync_done:
+                self._do_precise_clock_sync(remaining)
+                continue
+
+            if remaining > conn_sec:
+                sleep_chunk = min(1.0, max(0.02, remaining - conn_sec))
+                self._interruptible_sleep(sleep_chunk)
+                continue
+
+            # 阶段三：双连接池预热 + 最终登录确认（T-3s -> 点火点）
+            if not self._conn_warmed:
+                self._do_connection_warmup()
+
+            return 'ready'
+
+        return 'stopped'
+
+    def _is_response_not_on_sale(self, response):
+        """
+        判断响应是否为“尚未起售”（12306 在开售前返回空 secretStr 或 buttonTextInfo 含 '起售' / IS_TIME_NOT_BUY）
+        """
+        if not response or response.status_code != 200:
+            return False
+        result_json = response.json()
+        results = result_json.get('data.result') if isinstance(result_json, dict) else None
+        if not isinstance(results, list) or not results:
+            return False
+
+        matched_any = False
+        has_not_on_sale_flag = False
+        for raw in results:
+            parts = raw.split('|')
+            if len(parts) <= 33:
+                continue
+            # 检查是否属于用户关注车次（若配置了筛选）
+            train_code = parts[self.INDEX_TRAIN_NUMBER].upper()
+            if self.except_train_numbers and train_code in {x.upper() for x in self.except_train_numbers}:
+                continue
+            if self.allow_train_numbers and train_code not in {x.upper() for x in self.allow_train_numbers}:
+                continue
+            matched_any = True
+            order_text = parts[self.INDEX_ORDER_TEXT]
+            can_web_buy = parts[self.INDEX_TICKET_NUM]
+            secret_str = parts[self.INDEX_SECRET_STR]
+            if can_web_buy == 'Y' and order_text == '预订' and secret_str:
+                return False
+            if '起售' in order_text or can_web_buy == 'IS_TIME_NOT_BUY' or (not secret_str and order_text != '预订'):
+                has_not_on_sale_flag = True
+
+        return matched_any and has_not_on_sale_flag
+
+    def _execute_staggered_launch(self, station, date):
+        """
+        开售瞬间按实测 half_rtt 交错发射多个预热探针，先拿到已开售响应者胜出，
+        避免单枪早到撞“未起售”后白等一整个 RTT。
+        """
+        self.refresh_station(station)
+        self.left_date = date
+        half_rtt = ServerClock.estimated_one_way_seconds()
+        target_launch_ts = self._start_timestamp - half_rtt
+        probe_count = max(1, int(Config().LAUNCH_STAGGER_PROBES))
+        step_sec = max(0.0, float(Config().LAUNCH_STAGGER_STEP_MS) / 1000.0)
+
+        try:
+            if probe_count <= 1 or Const.IS_TEST:
+                if not self._wait_until_server_ts(target_launch_ts):
+                    return None
+                return self.query_by_date(date, session=self.session)
+
+            # 组装预热好的独立探针 Session 列表
+            sessions = [self.session] + list(self._probe_sessions[:probe_count - 1])
+            while len(sessions) < probe_count:
+                sessions.append(self.query.create_query_session())
+
+            result_q = queue.Queue()
+            cancel_event = threading.Event()
+
+            def _probe_worker(idx, sess, fire_ts):
+                if not self._wait_until_server_ts(fire_ts, cancel_event=cancel_event):
+                    result_q.put((idx, None))
+                    return
+                if cancel_event.is_set() or not self.is_alive:
+                    result_q.put((idx, None))
+                    return
+                resp = self.query_by_date(date, session=sess, log_start=(idx == 0))
+                result_q.put((idx, resp))
+
+            threads = []
+            for idx in range(probe_count):
+                fire_ts = target_launch_ts + idx * step_sec
+                t = threading.Thread(target=_probe_worker, args=(idx, sessions[idx], fire_ts), daemon=True)
+                t.start()
+                threads.append(t)
+
+            last_response = None
+            for _ in range(probe_count):
+                _, resp = result_q.get()
+                if resp is None:
+                    continue
+                last_response = resp
+                # 一旦任意探针返回 200 且不是“未起售”，立即取消尚未发出的后续探针并返回处理
+                if resp.status_code == 200 and not self._is_response_not_on_sale(resp):
+                    cancel_event.set()
+                    return resp
+
+            return last_response
+        finally:
+            self._launch_fired = True
+            self._close_probe_sessions()
 
     def is_in_cooldown(self, train_no, seat_name):
         key = (self.left_date, train_no, seat_name)
@@ -184,22 +500,54 @@ class Job:
         """
         while self.is_alive:
             app_available_check()
+
+            # 开售前分阶段静默挂机与预热
+            wait_state = self.wait_for_start_window()
+            if wait_state == 'stopped':
+                return
+            if wait_state == 'deferred':
+                return
+
+            # 开售瞬间交错精准点火（针对首选车站与日期）
+            if self._start_timestamp is not None and not self._launch_fired and not Const.IS_TEST:
+                QueryLog.print_job_start(self.job_name)
+                first_station = self.stations[0]
+                first_date = self.left_dates[0]
+                response = self._execute_staggered_launch(first_station, first_date)
+                if response is not None:
+                    not_on_sale = self._is_response_not_on_sale(response)
+                    self.handle_response(response)
+                    elapsed = response.elapsed.total_seconds() if getattr(response, 'elapsed', None) else 0.0
+                    QueryLog.add_query_time_log(time=elapsed, is_cdn=self.is_cdn)
+                    if not self.is_alive:
+                        return
+                    if not_on_sale and self.is_in_launch_retry_window():
+                        self._interruptible_sleep(self.LAUNCH_NOT_ON_SALE_RETRY_SLEEP)
+                    else:
+                        self.safe_stay()
+                    if is_main_thread():
+                        QueryLog.flush(sep='\t\t', publish=False)
+                if not Config().QUERY_JOB_THREAD_ENABLED:
+                    break
+                continue
+
             QueryLog.print_job_start(self.job_name)
             for station in self.stations:
                 self.refresh_station(station)
                 for date in self.left_dates:
                     self.left_date = date
                     response = self.query_by_date(date)
+                    not_on_sale = self._is_response_not_on_sale(response) if self.is_in_launch_retry_window() else False
                     self.handle_response(response)
                     elapsed = response.elapsed.total_seconds() if getattr(response, 'elapsed', None) else 0.0
                     QueryLog.add_query_time_log(time=elapsed, is_cdn=self.is_cdn)
                     if not self.is_alive:
                         return
-                    if self.check_current_time():
-                        self.safe_stay()
+                    if not_on_sale and self.is_in_launch_retry_window():
+                        # 极短点火窗口内返回未起售：零退避极速重试
+                        self._interruptible_sleep(self.LAUNCH_NOT_ON_SALE_RETRY_SLEEP)
                     else:
-                        interval = round(random.uniform(0, 5), 2)
-                        stay_second(3 + interval)
+                        self.safe_stay()
                     if is_main_thread():
                         QueryLog.flush(sep='\t\t', publish=False)
             if not Config().QUERY_JOB_THREAD_ENABLED:
@@ -224,16 +572,18 @@ class Job:
             raise RuntimeError(msg)
         return date_query.strftime("%Y-%m-%d")
 
-    def query_by_date(self, date):
+    def query_by_date(self, date, session=None, log_start=True):
         """
         通过日期进行查询
         """
+        sess = session or self.session
         date = self.judge_date_legal(date)
         from py12306.helpers.cdn import Cdn
-        QueryLog.add_log(
-            ('\n' if not is_main_thread() else '') +
-            QueryLog.MESSAGE_QUERY_START_BY_DATE.format(date, self.left_station, self.arrive_station)
-        )
+        if log_start:
+            QueryLog.add_log(
+                ('\n' if not is_main_thread() else '') +
+                QueryLog.MESSAGE_QUERY_START_BY_DATE.format(date, self.left_station, self.arrive_station)
+            )
         url = LEFT_TICKETS.get('url').format(
             left_date=date,
             left_station=self.left_station_code,
@@ -243,9 +593,9 @@ class Job:
         headers = {'Referer': API_QUERY_INIT_PAGE}
         if Config.is_cdn_enabled() and Cdn().is_ready:
             self.is_cdn = True
-            return self.session.cdn_request(url, headers=headers, timeout=self.query_time_out, allow_redirects=False)
+            return sess.cdn_request(url, headers=headers, timeout=self.query_time_out, allow_redirects=False)
         self.is_cdn = False
-        return self.session.get(url, headers=headers, timeout=self.query_time_out, allow_redirects=False)
+        return sess.get(url, headers=headers, timeout=self.query_time_out, allow_redirects=False)
 
     def sort_results(self, response):
         all_tickets_info = []
@@ -343,6 +693,7 @@ class Job:
                 return stay_second(self.retry_time)
 
             order_result = False
+            failure_reason = None
             user = self.get_user()
             if not user:
                 QueryLog.add_quick_log(QueryLog.MESSAGE_ORDER_USER_IS_EMPTY.format(self.retry_time)).flush()
@@ -352,7 +703,7 @@ class Job:
             if Config().is_cluster_enabled():
                 if self.cluster.get_lock(lock_id, Cluster.lock_do_order_time,
                                          {'node': self.cluster.node_name}):  # 获得下单锁
-                    order_result = self.do_order(user)
+                    order_result, failure_reason = self.do_order(user)
                     if not order_result:  # 下单失败，解锁
                         self.cluster.release_lock(lock_id)
                 else:
@@ -364,21 +715,22 @@ class Job:
                     ).flush()
                     stay_second(self.retry_time)
             else:
-                order_result = self.do_order(user)
+                order_result, failure_reason = self.do_order(user)
 
             # 任务已成功 通知集群/本地停止任务
             if order_result:
                 Event().job_destroy({'name': self.job_name})
                 return
-            else:
-                # 短期拉黑失败的 (车次, 席别)，避免反复死磕假余票
+            elif failure_reason in ('sold_out', 'slide'):
+                # 仅对明确无票/队列满/滑块拦截拉黑，避免把“系统忙/网络超时”误关 30 秒小黑屋
                 self.add_cooldown(train_no, seat)
 
     def do_order(self, user):
         if not self.check_passengers():
-            return False
+            return False, 'transient'
         order = Order(user=user, query=self)
-        return order.order()
+        ok = order.order()
+        return ok, getattr(order, 'failure_reason', None)
 
     def get_results(self, response):
         """
@@ -435,17 +787,21 @@ class Job:
         """
         from py12306.query.query import Query
         self.is_alive = False
+        self.is_in_standby = False
+        self._stop_event.set()
+        self._close_probe_sessions()
         QueryLog.add_quick_log(QueryLog.MESSAGE_QUERY_JOB_BEING_DESTROY.format(self.job_name)).flush()
         if self in Query().jobs:
             Query().jobs.remove(self)
 
     def safe_stay(self):
-        origin_interval = get_interval_num(self.interval)
+        active_interval = self.burst_interval if self.is_in_burst_window() else self.interval
+        origin_interval = get_interval_num(active_interval)
         interval = round(origin_interval + self.interval_additional, 2)
         QueryLog.add_stay_log(
             '%s + %s' % (origin_interval, self.interval_additional) if self.interval_additional else origin_interval
         )
-        stay_second(interval)
+        self._interruptible_sleep(interval)
 
     def set_passengers(self, passengers):
         UserLog.print_user_passenger_init_success(passengers)

@@ -13,6 +13,27 @@ class BaseLog:
     thread_logs = {}
     quick_log = []
     _lock = threading.RLock()
+    _file_handle = None
+    _file_handle_path = None
+
+    @classmethod
+    def _get_log_file_handle(cls):
+        log_path = Config().OUT_PUT_LOG_TO_FILE_PATH
+        with BaseLog._lock:
+            if (
+                BaseLog._file_handle is not None
+                and not BaseLog._file_handle.closed
+                and BaseLog._file_handle_path == log_path
+            ):
+                return BaseLog._file_handle
+            if BaseLog._file_handle is not None and not BaseLog._file_handle.closed:
+                try:
+                    BaseLog._file_handle.close()
+                except Exception:
+                    pass
+            BaseLog._file_handle = open(log_path, 'a', encoding='utf-8')
+            BaseLog._file_handle_path = log_path
+            return BaseLog._file_handle
 
     @classmethod
     def add_log(cls, content=''):
@@ -40,26 +61,21 @@ class BaseLog:
                 sys.exit()
             return
 
-        need_close = False
         out_file = file
         if out_file is None and Config().OUT_PUT_LOG_TO_FILE_ENABLED and not Const.IS_TEST:
-            out_file = open(Config().OUT_PUT_LOG_TO_FILE_PATH, 'a', encoding='utf-8')
-            need_close = True
+            out_file = cls._get_log_file_handle()
         if not out_file:
             out_file = None
 
-        try:
-            if publish and is_quick and Config().is_cluster_enabled() and Cluster().is_ready:
-                f = io.StringIO()
-                with redirect_stdout(f):
-                    print(*logs, sep=sep, end='' if end == '\n' else end)
-                out = f.getvalue()
-                Cluster().publish_log_message(out)
-            else:
+        if publish and is_quick and Config().is_cluster_enabled() and Cluster().is_ready:
+            f = io.StringIO()
+            with redirect_stdout(f):
+                print(*logs, sep=sep, end='' if end == '\n' else end)
+            out = f.getvalue()
+            Cluster().publish_log_message(out)
+        else:
+            with cls._lock:
                 print(*logs, sep=sep, end=end, file=out_file, flush=True)
-        finally:
-            if need_close and out_file is not None:
-                out_file.close()
 
         if exit:
             sys.exit()

@@ -30,7 +30,12 @@ class Order:
     """
     max_queue_wait = 60 * 5  # 最大排队时长（秒）
     retry_time = 3
-    wait_queue_interval = 2
+    wait_queue_interval = 1.5
+    fast_queue_poll_interval = 0.4
+    _SOLD_OUT_KEYWORDS = (
+        '余票不足', '无票', '已售完', '售罄', '没有足够的票', '排队人数现已超过余票数',
+        '票额不足', '暂无余票', '当前剩余票数不足',
+    )
 
     def __init__(self, query, user):
         self.session = user.session
@@ -42,6 +47,7 @@ class Order:
         self.user_ins = user
         self.is_slide = False
         self.is_need_auth_code = False
+        self.failure_reason = None  # 'sold_out' | 'slide' | 'transient' | None
         self.passenger_ticket_str = ''
         self.old_passenger_str = ''
         self.current_queue_wait = 0
@@ -49,6 +55,14 @@ class Order:
         self.order_id = 0
 
         self.make_passenger_ticket_str()
+
+    @classmethod
+    def _classify_error_message(cls, message):
+        text = str(message or '')
+        for kw in cls._SOLD_OUT_KEYWORDS:
+            if kw in text:
+                return 'sold_out'
+        return 'transient'
 
     def order(self):
         """
@@ -61,29 +75,41 @@ class Order:
         return self.normal_order()
 
     def normal_order(self):
-        if not self.user_ins.check_user_session():
-            OrderLog.add_quick_log('下单前检测到登录态已失效，准备重新登录...').flush()
-            self.user_ins.handle_login(expire=True)
-            return False
+        self.failure_reason = None
+        # 下单期间静音后台心跳，防止与下单线程并发操作 user.session
+        if hasattr(self.user_ins, 'enter_quiet_window'):
+            self.user_ins.enter_quiet_window(30)
 
-        order_request_res = self.submit_order_request()
-        if order_request_res == -1:
-            return self.order_did_success()
-        elif not order_request_res:
+        skip_check = (
+            bool(Config().ORDER_SKIP_CHECK_USER_IF_RECENT)
+            and hasattr(self.user_ins, 'is_session_recently_verified')
+            and self.user_ins.is_session_recently_verified(max_age=15.0)
+        )
+        if not skip_check:
+            if not self.user_ins.check_user_session():
+                self.failure_reason = 'transient'
+                OrderLog.add_quick_log('下单前检测到登录态已失效，准备重新登录...').flush()
+                self.user_ins.handle_login(expire=True)
+                return False
+
+        if not self.submit_order_request():
             return False
 
         init_res, self.is_slide, _ = self.user_ins.request_init_dc_page()
         if not init_res:
+            self.failure_reason = 'transient'
             return False
 
         if self.is_slide:
+            self.failure_reason = 'slide'
             OrderLog.add_quick_log('当前订单需要人工人机验证，请直接前往 12306 官方网页/App 完成操作或使用官方候补购票').flush()
             return False
 
         if not self.check_order_info():
             return False
-        if not self.get_queue_count():
-            return False
+        if not Config().ORDER_SKIP_QUEUE_COUNT:
+            if not self.get_queue_count():
+                return False
         if not self.confirm_single_for_queue():
             return False
 
@@ -193,10 +219,10 @@ class Order:
             OrderLog.add_quick_log(OrderLog.MESSAGE_SUBMIT_ORDER_REQUEST_SUCCESS).flush()
             return True
         else:
+            messages = result.get('messages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
+            self.failure_reason = self._classify_error_message(messages)
             OrderLog.add_quick_log(
-                OrderLog.MESSAGE_SUBMIT_ORDER_REQUEST_FAIL.format(
-                    result.get('messages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
-                )
+                OrderLog.MESSAGE_SUBMIT_ORDER_REQUEST_FAIL.format(messages)
             ).flush()
         return False
 
@@ -235,6 +261,7 @@ class Order:
                     error = '无法提交您的订单! ' + str(err_msg)
                 else:
                     error = '出票失败! ' + str(err_msg)
+            self.failure_reason = self._classify_error_message(error)
             OrderLog.add_quick_log(OrderLog.MESSAGE_CHECK_ORDER_INFO_FAIL.format(error)).flush()
         return False
 
@@ -278,10 +305,12 @@ class Order:
                             ticket_number = ticket[1]
                             seat_count = int(ticket_number) if ticket_number.isdigit() else 0
                         if seat_count <= 0:
+                            self.failure_reason = 'sold_out'
                             OrderLog.add_quick_log(OrderLog.MESSAGE_GET_QUEUE_INFO_NO_SEAT).flush()
                             return False
 
             if str(result.get('data.op_2')).lower() == 'true':
+                self.failure_reason = 'sold_out'
                 OrderLog.add_quick_log(OrderLog.MESSAGE_GET_QUEUE_LESS_TICKET).flush()
                 return False
 
@@ -291,10 +320,10 @@ class Order:
             ).flush()
             return True
         else:
+            err = result.get('messages', result.get('validateMessages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR))
+            self.failure_reason = self._classify_error_message(err)
             OrderLog.add_quick_log(
-                OrderLog.MESSAGE_GET_QUEUE_COUNT_FAIL.format(
-                    result.get('messages', result.get('validateMessages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR))
-                )
+                OrderLog.MESSAGE_GET_QUEUE_COUNT_FAIL.format(err)
             ).flush()
         return False
 
@@ -336,16 +365,16 @@ class Order:
                 OrderLog.add_quick_log(OrderLog.MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_SUCCESS).flush()
                 return True
             else:
+                err_msg = result.get('data.errMsg', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
+                self.failure_reason = self._classify_error_message(err_msg)
                 OrderLog.add_quick_log(
-                    OrderLog.MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_ERROR.format(
-                        result.get('data.errMsg', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
-                    )
+                    OrderLog.MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_ERROR.format(err_msg)
                 ).flush()
         else:
+            messages = result.get('messages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
+            self.failure_reason = self._classify_error_message(messages)
             OrderLog.add_quick_log(
-                OrderLog.MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_FAIL.format(
-                    result.get('messages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
-                )
+                OrderLog.MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_FAIL.format(messages)
             ).flush()
         return False
 
@@ -369,7 +398,7 @@ class Order:
                 headers={'Referer': API_INITDC_URL}
             )
             result = response.json()
-            poll_interval = 1 if self.queue_num <= 3 else self.wait_queue_interval
+            poll_interval = self.fast_queue_poll_interval if self.queue_num <= 5 else self.wait_queue_interval
 
             if result.get('status') and 'data' in result:
                 result_data = result['data']
@@ -381,37 +410,39 @@ class Order:
                     if wait_time == -1:
                         return order_id
                     elif wait_time == -100:
-                        poll_interval = 1
+                        poll_interval = self.fast_queue_poll_interval
                     elif wait_time >= 0:
                         OrderLog.add_quick_log(
                             OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_WAITING.format(
                                 result_data.get('waitCount', 0), wait_time
                             )
                         ).flush()
-                        if wait_time <= 2:
-                            poll_interval = 1
+                        if wait_time <= 1:
+                            poll_interval = self.fast_queue_poll_interval
+                        elif wait_time <= 3:
+                            poll_interval = 0.8
                         else:
-                            poll_interval = min(3, max(1, int(wait_time / 2)))
+                            poll_interval = min(2.0, max(0.8, wait_time / 2.0))
                     else:
+                        fail_msg = result_data.get('msg', wait_time)
+                        self.failure_reason = self._classify_error_message(fail_msg)
                         OrderLog.add_quick_log(
-                            OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL.format(
-                                result_data.get('msg', wait_time)
-                            )
+                            OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL.format(fail_msg)
                         ).flush()
                         return False
                 elif result_data.get('msg'):
+                    fail_msg = result_data.get('msg', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
+                    self.failure_reason = self._classify_error_message(fail_msg)
                     OrderLog.add_quick_log(
-                        OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL.format(
-                            result_data.get('msg', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
-                        )
+                        OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL.format(fail_msg)
                     ).flush()
-                    stay_second(self.retry_time)
+                    # 0 延迟快速失败，立即释放以尝试备选车次/席别
                     return False
             elif result.get('messages') or result.get('validateMessages'):
+                fail_msg = result.get('messages', result.get('validateMessages'))
+                self.failure_reason = self._classify_error_message(fail_msg)
                 OrderLog.add_quick_log(
-                    OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL.format(
-                        result.get('messages', result.get('validateMessages'))
-                    )
+                    OrderLog.MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL.format(fail_msg)
                 ).flush()
                 return False
 

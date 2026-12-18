@@ -117,6 +117,27 @@ class Config:
     # 下单失败后的车次+席别短期冷却时长（秒），防止死磕假余票
     ORDER_COOLDOWN_SECONDS = 30
 
+    # 开售分阶段休眠 / 预热 / 交错点火配置
+    PRE_START_WARMUP_SECONDS = 180        # 开售前预热阶段（刷新接口与Cookie、检查账号乘客）
+    PRE_START_SYNC_SECONDS = 25           # 开售前高精度多采样对时时间点
+    PRE_START_CONN_WARMUP_SECONDS = 3     # 开售前双连接池预热与最终登录确认时间点
+    LAUNCH_STAGGER_PROBES = 3             # 开售瞬间并发交错探针数（1=单枪，建议 2~3）
+    LAUNCH_STAGGER_STEP_MS = 80           # 并发探针交错间隔（毫秒）
+    LAUNCH_RETRY_WINDOW_SECONDS = 2.0     # 开售后未起售状态极速重试窗口（秒）
+    BURST_QUERY_INTERVAL = {'min': 0.25, 'max': 0.5}  # 开售爆发期查询间隔（秒）
+    BURST_DURATION_SECONDS = 30           # 开售爆发期时长（秒），之后自动回落至 QUERY_INTERVAL
+
+    # 下单热路径加速
+    ORDER_SKIP_CHECK_USER_IF_RECENT = 1   # 近期（15s内）已确认会话时，跳过下单前 checkUser RTT
+    ORDER_SKIP_QUEUE_COUNT = 1            # 跳过非必须的 getQueueCount RTT 直接进入排队
+
+    # 心跳保活与静音窗口
+    USER_HEARTBEAT_IDLE_INTERVAL = 300    # 远期静默挂机时的轻量保活间隔（秒）
+    USER_HEARTBEAT_QUIET_AFTER_SECONDS = 60  # 开售后暂停后台心跳的静音时长（秒）
+
+    # 查询状态文件落盘节流（每 N 次查询写一次 status.json）
+    QUERY_STATUS_SAVE_INTERVAL = 10
+
     envs = []
     retry_time = 5
     last_modify_time = 0

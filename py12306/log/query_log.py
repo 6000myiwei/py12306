@@ -2,6 +2,7 @@
 import datetime
 import json
 import sys
+import time
 from os import path
 
 from py12306.config import Config
@@ -48,6 +49,8 @@ class QueryLog(BaseLog):
         super().__init__()
         self.data_path = Config().QUERY_DATA_DIR + 'status.json'
         self.cluster = Cluster()
+        self._unsaved_count = 0
+        self._last_save_monotonic = 0.0
 
     @classmethod
     def init_data(cls):
@@ -194,7 +197,13 @@ class QueryLog(BaseLog):
             else:
                 self.data['query_count'] += 1
                 self.data['last_time'] = str(datetime.datetime.now())
-                self.save_data()
+                self._unsaved_count += 1
+                save_interval = max(1, int(Config().QUERY_STATUS_SAVE_INTERVAL))
+                now_mono = time.monotonic()
+                if self._unsaved_count >= save_interval or (now_mono - self._last_save_monotonic) >= 5.0:
+                    self.save_data()
+                    self._unsaved_count = 0
+                    self._last_save_monotonic = now_mono
 
     def save_data(self):
         with open(self.data_path, 'w') as file:

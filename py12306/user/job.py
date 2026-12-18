@@ -53,6 +53,9 @@ class UserJob:
         self.passengers = []
         self._login_lock = threading.Lock()
         self._is_logging_in = False
+        self.last_session_verified_monotonic = 0.0
+        self._quiet_until_monotonic = 0.0
+        self.last_init_dc_transient_error = False
         self.init_data(info)
 
     def init_data(self, info):
@@ -92,17 +95,54 @@ class UserJob:
                 return
             stay_second(self.check_interval)
 
+    def enter_quiet_window(self, seconds):
+        """在开售/下单关键窗口内暂停后台心跳，避免与下单线程争用 user.session"""
+        until = time.monotonic() + max(0.0, float(seconds))
+        if until > self._quiet_until_monotonic:
+            self._quiet_until_monotonic = until
+
+    def is_in_quiet_window(self):
+        return time.monotonic() < self._quiet_until_monotonic
+
+    def is_session_recently_verified(self, max_age=15.0):
+        return self.last_session_verified_monotonic > 0 and (
+            time.monotonic() - self.last_session_verified_monotonic
+        ) <= max_age
+
+    def warm_for_order(self):
+        """开售前预热下单 Session 的 TCP/TLS 连接并完成最终登录态校验"""
+        ok = self.check_user_session()
+        if ok:
+            self.set_last_heartbeat()
+        return ok
+
+    def _effective_heartbeat_interval(self):
+        base = Config().USER_HEARTBEAT_INTERVAL
+        try:
+            from py12306.query.query import Query
+            if Query.is_account_in_standby(self.key):
+                return max(base, Config().USER_HEARTBEAT_IDLE_INTERVAL)
+        except Exception:
+            pass
+        return base
+
     def check_heartbeat(self):
+        # 开售/下单静音窗口内暂停后台心跳，防止与下单线程竞争 session
+        if self.is_in_quiet_window():
+            return True
+
+        effective_interval = self._effective_heartbeat_interval()
         # 心跳检测
-        if self.get_last_heartbeat() and (time_int() - self.get_last_heartbeat()) < Config().USER_HEARTBEAT_INTERVAL:
+        if self.get_last_heartbeat() and (time_int() - self.get_last_heartbeat()) < effective_interval:
             return True
         # 只有单机或主节点才能走到这
-        if self.is_first_time() or not self.check_user_is_login():
+        is_standby = effective_interval > Config().USER_HEARTBEAT_INTERVAL
+        if self.is_first_time() or not self.check_user_is_login(lightweight=is_standby):
             if not self.handle_login():
                 return False
 
         self.user_did_load()
-        message = UserLog.MESSAGE_USER_HEARTBEAT_NORMAL.format(self.get_name(), Config().USER_HEARTBEAT_INTERVAL)
+        message = UserLog.MESSAGE_USER_HEARTBEAT_NORMAL.format(self.get_name(), effective_interval)
         UserLog.add_quick_log(message).flush()
         return True
 
@@ -297,7 +337,7 @@ class UserJob:
                 time.sleep(self.retry_time)
         return None, None
 
-    def check_user_is_login(self):
+    def check_user_is_login(self, lightweight=False):
         t0 = time.monotonic()
         response = self.session.post(API_USER_LOGIN_CHECK, data={})
         rtt = time.monotonic() - t0
@@ -307,9 +347,15 @@ class UserJob:
             ServerClock.update_from_conf(server_now, rtt_seconds=rtt)
         is_login = result.get('data.is_login', False) == 'Y'
         if is_login:
-            self.save_user()
+            self.last_session_verified_monotonic = time.monotonic()
             self.set_last_heartbeat()
-            return self.get_user_info()
+            # 远期挂机轻量保活且已有用户信息时，跳过多余的 initQueryUserInfoApi 与重复写盘
+            if lightweight and self.info:
+                return True
+            if self.get_user_info():
+                return True
+            self.save_user()
+            return False
         return is_login
 
     def check_user_session(self):
@@ -320,7 +366,10 @@ class UserJob:
             headers={'If-Modified-Since': '0', 'Cache-Control': 'no-cache'},
         )
         result = response.json()
-        return bool(result.get('data.flag'))
+        ok = bool(result.get('data.flag'))
+        if ok:
+            self.last_session_verified_monotonic = time.monotonic()
+        return ok
 
     def auth_uamtk(self):
         response = self.session.post(API_AUTH_UAMTK.get('url'), {'appid': 'otn'}, headers={
@@ -382,6 +431,7 @@ class UserJob:
         self.save_user()
         self.get_user_info()
         ServerClock.sync(self.session)
+        self.last_session_verified_monotonic = time.monotonic()
         self.set_last_heartbeat()
         self.is_ready = True
         # 预先拉取乘车人信息，避免发现余票时才发起额外网络请求
@@ -506,8 +556,13 @@ class UserJob:
     def response_login_check(self, response, **kwargs):
         if self._is_logging_in:
             return
+        # 跳过 HTML 等非 JSON 响应（如 initDc 页面），避免热路径上无意义的 JSON 解析异常
+        content_type = (response.headers.get('Content-Type') or '').lower() if getattr(response, 'headers', None) else ''
+        if content_type and 'json' not in content_type and 'javascript' not in content_type:
+            return
         can_relogin = (not Config().is_cluster_enabled()) or Config().is_master()
         if can_relogin and response.json().get('data.noLogin') == 'true':
+            self.last_session_verified_monotonic = 0.0
             self.handle_login(expire=True)
 
     def get_user_passengers(self, max_retries=None):
@@ -671,6 +726,7 @@ class UserJob:
         """
         请求下单页面 拿到 token 与表单参数
         """
+        self.last_init_dc_transient_error = False
         data = {'_json_att': ''}
         response = self.session.post(
             API_INITDC_URL,
@@ -679,26 +735,26 @@ class UserJob:
         )
         html = response.text or ''
         if response.status_code != 200:
+            self.last_init_dc_transient_error = True
             OrderLog.add_quick_log(f'请求 initDc 页面失败，状态码: {response.status_code}').flush()
             return False, False, html
         if html.find('系统忙，请稍后重试') != -1:
+            self.last_init_dc_transient_error = True
             OrderLog.add_quick_log(OrderLog.MESSAGE_REQUEST_INIT_DC_PAGE_FAIL).flush()
             return False, False, html
 
         token = re.search(r"var\s+globalRepeatSubmitToken\s*=\s*'([^']+)'", html)
         try:
             form_obj = self._extract_js_object(html, 'ticketInfoForPassengerForm')
-            order_obj = self._extract_js_object(html, 'orderRequestDTO')
         except Exception as e:
             OrderLog.add_quick_log(f'解析 initDc 表单 JSON 失败: {e}').flush()
             return False, False, html
 
-        if not token or not form_obj or not order_obj:
+        if not token or not form_obj:
             missing = [
                 name for name, matched in (
                     ('globalRepeatSubmitToken', token),
                     ('ticketInfoForPassengerForm', form_obj),
-                    ('orderRequestDTO', order_obj),
                 ) if not matched
             ]
             OrderLog.add_quick_log(
@@ -708,7 +764,7 @@ class UserJob:
 
         self.global_repeat_submit_token = token.group(1)
         self.ticket_info_for_passenger_form = form_obj
-        self.order_request_dto = order_obj
+        self.order_request_dto = None
 
         slide_val = re.search(r"var\s+if_check_slide_passcode\s*=\s*'(\d?)'", html)
         is_slide = False
